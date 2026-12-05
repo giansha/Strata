@@ -1130,6 +1130,8 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
         }
     }
     stats_.pinned = I.pinned;
+    if (Impl::env_on("STRATA_NEMO_READY_FIRST"))
+        std::fprintf(stderr, "strata-nemotron: submitting ready expert compute before miss copies\n");
 
     vram_mark("expert arena (host)");
     // ---- scratch for a chunk of C rows ----
@@ -2000,6 +2002,17 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     const int ohalf = (int) (b.moe & 1);
                     const int64_t ocap = I.ring ? I.ring_n / 2 : 0;
                     int64_t on = 0;
+                    const bool ready_first = Impl::env_on("STRATA_NEMO_READY_FIRST");
+                    struct PendingExpertCopy { uint8_t* dst; int32_t expert; };
+                    std::vector<PendingExpertCopy> pending_copies;
+                    const auto submit_copy = [&](uint8_t* dst, int32_t e) {
+                        if (ready_first) {
+                            pending_copies.push_back({dst, e});
+                        } else {
+                            cudaMemcpyAsync(dst, X.up + (size_t) e * X.ub, X.ub, cudaMemcpyHostToDevice, I.cst);
+                            cudaMemcpyAsync(dst + X.ub, X.dn + (size_t) e * X.db, X.db, cudaMemcpyHostToDevice, I.cst);
+                        }
+                    };
                     X.dsc_ticks = UINT64_MAX;   // (LFU_FAST: this pass's victim searches share one decay table)
                     for (size_t u = 0; u < uniq.size(); ++u) {
                         const int32_t e = uniq[u];
@@ -2015,8 +2028,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         if (sl < 0 && on < ocap) {
                             if (on == 0 && I.ovf_rec[ohalf]) NCK(cudaStreamWaitEvent(I.cst, I.ovf_ev[ohalf], 0));
                             uint8_t* dst = I.ring + (size_t) (ohalf * ocap + on++) * I.blob;
-                            cudaMemcpyAsync(dst, X.up + (size_t) e * X.ub, X.ub, cudaMemcpyHostToDevice, I.cst);
-                            cudaMemcpyAsync(dst + X.ub, X.dn + (size_t) e * X.db, X.db, cudaMemcpyHostToDevice, I.cst);
+                            submit_copy(dst, e);
                             ovf[u] = dst;
                             ready_of[u] = 0;
                             ++stats_.expert_misses;
@@ -2037,8 +2049,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         FT[(size_t) sl] = I.tok;
                         ready_of[u] = 0;
                         uint8_t* dst = I.slot_ptr(X, sl);
-                        cudaMemcpyAsync(dst, X.up + (size_t) e * X.ub, X.ub, cudaMemcpyHostToDevice, I.cst);
-                        cudaMemcpyAsync(dst + X.ub, X.dn + (size_t) e * X.db, X.db, cudaMemcpyHostToDevice, I.cst);
+                        submit_copy(dst, e);
                     }
                     // the list: ready entries from the front, waiting ones from the back
                     int64_t na = 0, nb_ = 0;
@@ -2065,6 +2076,11 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     if (na > 0)
                         strata::kernels::nemo_experts_part(X.tu, X.td, dptr, dptr + KM, ds2, ds2 + KM, doidx, dxidx, na,
                                                            I.lat, I.eh, KT, L, FF, st);
+                    for (const PendingExpertCopy& copy : pending_copies) {
+                        const int32_t e = copy.expert;
+                        cudaMemcpyAsync(copy.dst, X.up + (size_t) e * X.ub, X.ub, cudaMemcpyHostToDevice, I.cst);
+                        cudaMemcpyAsync(copy.dst + X.ub, X.dn + (size_t) e * X.db, X.db, cudaMemcpyHostToDevice, I.cst);
+                    }
                     NCK(cudaEventRecord(I.cev, I.cst));
                     NCK(cudaStreamWaitEvent(st, I.cev, 0));
                     if (nb_ > 0)
