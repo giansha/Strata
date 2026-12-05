@@ -1684,7 +1684,7 @@ bool NemoModel::forward_all(const int32_t* tokens, int64_t n, float* all, std::s
 
 bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std::string& err) {
     Impl& I = *impl_;
-    const int64_t E = g_.n_embd, DI = g_.ssm_d_inner, CD = g_.ssm_conv_dim(), IN = g_.ssm_in_dim();
+    const int64_t E = g_.n_embd, DI = g_.ssm_d_inner, CD = g_.ssm_conv_dim(), SSM_IN = g_.ssm_in_dim();
     const int64_t QD = g_.n_head * g_.head_dim, KD = g_.n_head_kv * g_.head_dim;
     const int64_t NE = g_.n_expert, K = g_.n_expert_used, L = g_.moe_latent, FF = g_.n_ff_exp, SH = g_.n_ff_shexp;
     const float eps = (float) g_.rms_eps;
@@ -1733,10 +1733,10 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
             strata::kernels::nemo_rms_norm_rows(I.x, b.norm, I.xn, T, E, eps, st);
             if (b.kind == NemotronBlock::Mamba) {
                 // a verify window keeps its in_proj rows for the replay (spec_step)
-                float* zx = I.verify ? I.spec_zx + (size_t) b.mamba * strata::kernels::NEMO_GEMV_MAX_M * IN : I.zx;
+                float* zx = I.verify ? I.spec_zx + (size_t) b.mamba * strata::kernels::NEMO_GEMV_MAX_M * SSM_IN : I.zx;
                 for (int64_t s0 = 0; s0 < T; s0 += I.SC) {
                     const int64_t n1 = std::min<int64_t>(I.SC, T - s0);
-                    I.gemm(b.in, I.xn + s0 * E, E, zx, IN, n1, false, false);
+                    I.gemm(b.in, I.xn + s0 * E, E, zx, SSM_IN, n1, false, false);
                     if (n1 == 1) {
                         strata::kernels::mamba_conv_step(b.conv, zx + DI, b.conv_w, b.conv_b, I.xbc, CD, ms.d_conv, st);
                         strata::kernels::mamba_ssm_step(b.state, I.xbc, zx + DI + CD, b.dt_b, b.A, b.D, I.y, ms, st);
@@ -1745,9 +1745,9 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         // STRATA_NEMO_MAMBA_SWAP: the verify window leaves the new state in spec_state / spec_conv
                         float* so = I.verify_swap ? I.spec_state[(size_t) b.mamba] : nullptr;
                         float* co = I.verify_swap ? I.spec_conv[(size_t) b.mamba] : nullptr;
-                        strata::kernels::mamba_conv_prefill(b.conv, zx, IN, b.conv_w, b.conv_b, I.xbc, n1, ms, st, co);
-                        strata::kernels::mamba_ssm_scan(b.state, I.xbc, zx, IN, b.dt_b, b.A, b.D, I.y, n1, ms, st, so);
-                        strata::kernels::mamba_gated_norm_rows(I.y, zx, IN, b.ssm_norm, I.y, n1, DI, ms.G, eps, st);
+                        strata::kernels::mamba_conv_prefill(b.conv, zx, SSM_IN, b.conv_w, b.conv_b, I.xbc, n1, ms, st, co);
+                        strata::kernels::mamba_ssm_scan(b.state, I.xbc, zx, SSM_IN, b.dt_b, b.A, b.D, I.y, n1, ms, st, so);
+                        strata::kernels::mamba_gated_norm_rows(I.y, zx, SSM_IN, b.ssm_norm, I.y, n1, DI, ms.G, eps, st);
                     }
                     I.gemm(b.out, I.y, DI, I.x + s0 * E, E, n1, false, true);   // x += out_proj(y)
                 }
@@ -2735,7 +2735,7 @@ bool NemoModel::spec_step(int32_t next, int n, std::vector<int32_t>& out, std::s
     }
     n = M.drafted;
     w.resize((size_t) n + 1);
-    const int64_t E = g_.n_embd, IN = g_.ssm_in_dim(), Mw = n + 1;
+    const int64_t E = g_.n_embd, SSM_IN = g_.ssm_in_dim(), Mw = n + 1;
     const size_t sb = sizeof(float) * g_.ssm_n_head * g_.ssm_head_dim() * g_.ssm_d_state;
     const size_t cb = sizeof(float) * g_.ssm_conv_dim() * (g_.ssm_d_conv - 1);
     cudaStream_t st = I.st;
@@ -2812,9 +2812,9 @@ bool NemoModel::spec_step(int32_t next, int n, std::vector<int32_t>& out, std::s
                     NCK(cudaMemcpyAsync(b.state, I.spec_state[(size_t) b.mamba], sb, cudaMemcpyDeviceToDevice, st));
                     NCK(cudaMemcpyAsync(b.conv, I.spec_conv[(size_t) b.mamba], cb, cudaMemcpyDeviceToDevice, st));
                 }
-                const float* zx = I.spec_zx + (size_t) b.mamba * strata::kernels::NEMO_GEMV_MAX_M * IN;
-                strata::kernels::mamba_conv_prefill(b.conv, zx, IN, b.conv_w, b.conv_b, I.xbc, a, ms, st);
-                strata::kernels::mamba_ssm_scan(b.state, I.xbc, zx, IN, b.dt_b, b.A, b.D, I.y, a, ms, st);
+                const float* zx = I.spec_zx + (size_t) b.mamba * strata::kernels::NEMO_GEMV_MAX_M * SSM_IN;
+                strata::kernels::mamba_conv_prefill(b.conv, zx, SSM_IN, b.conv_w, b.conv_b, I.xbc, a, ms, st);
+                strata::kernels::mamba_ssm_scan(b.state, I.xbc, zx, SSM_IN, b.dt_b, b.A, b.D, I.y, a, ms, st);
             }
         pos_ = p0 + a;
     }

@@ -48,7 +48,7 @@
 #include <thread>
 #include <vector>
 
-#include <unistd.h>
+#include "strata/platform/nemo_port.hpp"
 
 namespace {
 
@@ -248,7 +248,7 @@ strata::core::ConversationCache g_cc;   ///< --prompt-cache N / --conversation-c
 int64_t g_every = 16384;                ///< --prompt-cache-every M: a checkpoint every M tokens of a long read (0 = off)
 
 int run_serve(strata::core::NemoModel& m) {
-    std::signal(SIGPIPE, SIG_IGN);
+    strata::platform::nemo_ignore_sigpipe();
     const int64_t n_vocab = m.geometry().n_vocab;
     const auto st = m.stats();
     std::printf("INFO engine=strata-nemotron-v1 engine_kind=nemotron context=%lld kv=bf16 expert_slots=%lld "
@@ -283,7 +283,7 @@ int run_serve(strata::core::NemoModel& m) {
                 cv.notify_one();
                 continue;
             }
-            const ssize_t n = ::read(0, chunk, sizeof chunk);
+            const auto n = strata::platform::nemo_read(0, chunk, sizeof chunk);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             buf.append(chunk, (size_t) n);
@@ -765,15 +765,15 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-gguf") o.mtp_gguf = next();   // the MTP block from another GGUF (with --spec)
         else if (a == "--mtp-probe") { probe = std::atoi(next()); o.mtp = true; }
         else if (a == "--spec") { spec = std::atoi(next()); g_spec = spec; o.mtp = true; }
-        else if (a == "--tail-skip") setenv("STRATA_NEMO_TAIL_SKIP", next(), 1);
-        else if (a == "--prefetch") setenv("STRATA_NEMO_PREFETCH", next(), 1);
-        else if (a == "--prefetch-rank") setenv("STRATA_NEMO_PREFETCH_RANK", next(), 1);
-        else if (a == "--spec-min-p") setenv("STRATA_NEMO_SPEC_MIN_P", next(), 1);
-        else if (a == "--mtp-slots") setenv("STRATA_NEMO_MTP_SLOTS", next(), 1);
-        else if (a == "--evict") setenv("STRATA_NEMO_EVICT", next(), 1);
-        else if (a == "--skip-w") setenv("STRATA_NEMO_SKIP_W", next(), 1);
-        else if (a == "--prompt-skip-w") setenv("STRATA_NEMO_PROMPT_SKIP_W", next(), 1);
-        else if (a == "--prompt-skip-max") setenv("STRATA_NEMO_PROMPT_SKIP_MAX", next(), 1);
+        else if (a == "--tail-skip") strata::platform::nemo_set_env("STRATA_NEMO_TAIL_SKIP", next(), 1);
+        else if (a == "--prefetch") strata::platform::nemo_set_env("STRATA_NEMO_PREFETCH", next(), 1);
+        else if (a == "--prefetch-rank") strata::platform::nemo_set_env("STRATA_NEMO_PREFETCH_RANK", next(), 1);
+        else if (a == "--spec-min-p") strata::platform::nemo_set_env("STRATA_NEMO_SPEC_MIN_P", next(), 1);
+        else if (a == "--mtp-slots") strata::platform::nemo_set_env("STRATA_NEMO_MTP_SLOTS", next(), 1);
+        else if (a == "--evict") strata::platform::nemo_set_env("STRATA_NEMO_EVICT", next(), 1);
+        else if (a == "--skip-w") strata::platform::nemo_set_env("STRATA_NEMO_SKIP_W", next(), 1);
+        else if (a == "--prompt-skip-w") strata::platform::nemo_set_env("STRATA_NEMO_PROMPT_SKIP_W", next(), 1);
+        else if (a == "--prompt-skip-max") strata::platform::nemo_set_env("STRATA_NEMO_PROMPT_SKIP_MAX", next(), 1);
         else if (a == "--prompt-cache") cc_n = std::atoi(next());
         else if (a == "--prompt-cache-every") g_every = std::atoll(next());
         else if (a == "--conversation-cache-mib") cc_mib = std::atoll(next());
@@ -803,7 +803,7 @@ int main(int argc, char** argv) {
         const int64_t card = o.vram_limit_mib > 0 ? o.vram_limit_mib : (int64_t) (tot >> 20);
         if (card < 20480) {
             if (!chunk_given) o.chunk = 8192;
-            if (!std::getenv("STRATA_NEMO_RING")) setenv("STRATA_NEMO_RING", "48", 1);
+            if (!std::getenv("STRATA_NEMO_RING")) strata::platform::nemo_set_env("STRATA_NEMO_RING", "48", 1);
             std::fprintf(stderr, "strata-nemotron: a %lld MiB card: the small-card profile (chunk %lld, prompt ring %s)\n",
                          (long long) card, (long long) o.chunk, std::getenv("STRATA_NEMO_RING"));
             if (const char* pf = std::getenv("STRATA_NEMO_PREFETCH"); pf && std::atoi(pf) == 0)
