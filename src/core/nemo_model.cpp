@@ -1097,7 +1097,10 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
         size_t total = 0;
         for (const ExpertLayer& X : I.ex) total += (size_t) NE * (X.ub + X.db);
         uint8_t* arena = nullptr;
-        if (cudaMallocHost((void**) &arena, total) != cudaSuccess) {
+        if (Impl::env_on("STRATA_NEMO_MMAP_EXPERTS")) {
+            I.pinned = false;
+            std::fprintf(stderr, "strata-nemotron: using file-mapped expert weights\n");
+        } else if (cudaMallocHost((void**) &arena, total) != cudaSuccess) {
             cudaGetLastError();
             I.pinned = false;
             std::fprintf(stderr, "strata-nemotron: no page-locked arena for the experts (%.1f GiB): copies go through "
