@@ -224,6 +224,7 @@ int run_ppl(strata::core::NemoModel& m, const char* path, int64_t ctx, int64_t c
                 if (timeline_path) timeline_ms.push_back(ms_since(step_start));
             }
             if (timeline_path) {
+                m.profile_report(true);
                 FILE* timeline = std::fopen(timeline_path, "wb");
                 if (!timeline) { std::fprintf(stderr, "cannot write timeline\n"); return 1; }
                 std::fprintf(timeline, "position,input_id,forward_ms\n");
