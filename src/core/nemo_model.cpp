@@ -2323,7 +2323,9 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                 I.fill_tok[(size_t) nm][(size_t) sl] = I.tok;
                                 uint8_t* dst = I.slot_ptr(XN, sl);
                                 NCK(I.copy_expert(dst, XN, e, true));
-                                if (I.resident_ready_event && T == 1 && !I.verify) {
+                                if (I.resident_ready_event && ((T == 1 && !I.verify) ||
+                                    (I.verify && env_on("STRATA_NEMO_RESIDENT_MTP") &&
+                                     (pt == 1 || (I.prefetch_budget >= 0 && I.prefetch_budget <= K))))) {
                                     const size_t event_index = (size_t) (budget_issued - 1);
                                     NCK(cudaEventRecord(I.prediction_done[(size_t) nm][event_index], I.cst));
                                     I.prediction_tok[(size_t) nm][(size_t) e] = I.tok;
