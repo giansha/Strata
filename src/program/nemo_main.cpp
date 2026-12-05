@@ -216,8 +216,21 @@ int run_ppl(strata::core::NemoModel& m, const char* path, int64_t ctx, int64_t c
             // the first half as a prompt, then the scored half token by token through the decode path
             const int64_t h = ctx / 2;
             if (!m.forward(tok.data(), h, lg.data() + (h - 1) * n_vocab, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
-            for (int64_t t = h; t < ctx - 1; ++t)
+            const char* timeline_path = std::getenv("STRATA_NEMO_TIMELINE_CSV");
+            std::vector<double> timeline_ms;
+            for (int64_t t = h; t < ctx - 1; ++t) {
+                const auto step_start = Clock::now();
                 if (!m.forward(tok.data() + t, 1, lg.data() + t * n_vocab, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                if (timeline_path) timeline_ms.push_back(ms_since(step_start));
+            }
+            if (timeline_path) {
+                FILE* timeline = std::fopen(timeline_path, "wb");
+                if (!timeline) { std::fprintf(stderr, "cannot write timeline\n"); return 1; }
+                std::fprintf(timeline, "position,input_id,forward_ms\n");
+                for (size_t j = 0; j < timeline_ms.size(); ++j)
+                    std::fprintf(timeline, "%lld,%d,%.6f\n", (long long) h + (long long) j, tok[(size_t) h + j], timeline_ms[j]);
+                std::fclose(timeline);
+            }
         } else if (!m.forward_all(tok.data(), ctx, lg.data(), err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
         for (int64_t t = ctx / 2; t < ctx - 1; ++t) {
             const float* l = lg.data() + t * n_vocab;
