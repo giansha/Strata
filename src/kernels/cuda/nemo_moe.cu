@@ -160,10 +160,10 @@ void nemo_router(const float* logits, const float* bias, int32_t* ids, float* we
 }
 
 void nemo_router_resident(const float* logits, const float* bias, const uint8_t* allowed, int32_t* ids, float* weights,
-                          int64_t n_expert, int64_t k, int exact_top, float scale, bool norm, void* stream) {
-    if (n_expert <= 0 || n_expert > 1024 || k <= 0 || k > 32 || exact_top < 0 || exact_top > k) return;
+                          int64_t n_tok, int64_t n_expert, int64_t k, int exact_top, float scale, bool norm, void* stream) {
+    if (n_tok <= 0 || n_expert <= 0 || n_expert > 1024 || k <= 0 || k > 32 || exact_top < 0 || exact_top > k) return;
     const int threads = (int) ((n_expert + 31) / 32 * 32);
-    router_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(logits, bias, ids, weights, (int) n_expert,
+    router_kernel<<<(unsigned) n_tok, threads, 0, (cudaStream_t) stream>>>(logits, bias, ids, weights, (int) n_expert,
                                                            (int) k, scale, norm ? 1 : 0, allowed, exact_top);
 }
 

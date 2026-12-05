@@ -1891,7 +1891,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                 I.gemm(b.gate, I.xn, E, I.logits, NE, T, false, false);
                 bool masked_router = false;
                 uint8_t* resident_mask = nullptr;
-                if (I.resident_route && T == 1 && !I.verify) {
+                if (I.resident_route && ((T == 1 && !I.verify) || (I.verify && env_on("STRATA_NEMO_RESIDENT_MTP")))) {
                     resident_mask = I.h_resident + (size_t) b.moe * NE;
                     int64_t ready = 0;
                     for (int64_t e = 0; e < NE; ++e) {
@@ -1910,7 +1910,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     }
                     if (ready >= K) {
                         NCK(cudaMemcpyAsync(I.d_resident, resident_mask, (size_t) NE, cudaMemcpyHostToDevice, st));
-                        strata::kernels::nemo_router_resident(I.logits, b.bias, I.d_resident, I.ids, I.w, NE, K,
+                        strata::kernels::nemo_router_resident(I.logits, b.bias, I.d_resident, I.ids, I.w, T, NE, K,
                                                               (int) std::min<int64_t>(I.resident_exact, K),
                                                               (float) g_.expert_weights_scale, g_.expert_weights_norm, st);
                         masked_router = true;
@@ -1985,11 +1985,12 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     if (masked_router) {
                         for (size_t rank = 0; rank < h_ids.size(); ++rank) {
                             const int32_t e = h_ids[rank];
-                            if (e < 0 || e >= NE || (rank >= (size_t) I.resident_exact && !resident_mask[e])) {
+                            const size_t row_rank = rank % (size_t) K;
+                            if (e < 0 || e >= NE || (row_rank >= (size_t) I.resident_exact && !resident_mask[e])) {
                                 err = "resident router selected an invalid expert outside the ready mask";
                                 return false;
                             }
-                            if (rank < (size_t) I.resident_exact && !resident_mask[e]) ++I.resident_forced_misses;
+                            if (row_rank < (size_t) I.resident_exact && !resident_mask[e]) ++I.resident_forced_misses;
                             const int32_t selected_slot = X.slot_of[(size_t) e];
                             if (resident_mask[e] && selected_slot >= 0 &&
                                 I.fill_tok[(size_t) b.moe][(size_t) selected_slot] == I.tok) ++I.fresh_selected;

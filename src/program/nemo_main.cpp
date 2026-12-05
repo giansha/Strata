@@ -793,7 +793,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     const char* resident_route = std::getenv("STRATA_NEMO_RESIDENT_ROUTE");
-    if (resident_route && std::atoi(resident_route) != 0 && o.mtp) {
+    const char* resident_mtp = std::getenv("STRATA_NEMO_RESIDENT_MTP");
+    if (resident_route && std::atoi(resident_route) != 0 && o.mtp && !(resident_mtp && std::atoi(resident_mtp) != 0)) {
         std::fprintf(stderr, "strata-nemotron: resident-only routing is experimental and requires MTP off\n");
         return 2;
     }
