@@ -21,6 +21,10 @@ namespace strata::kernels {
 void nemo_router(const float* logits, const float* bias, int32_t* ids, float* weights, int64_t n_tok,
                  int64_t n_expert, int64_t k, float scale, bool norm, void* stream);
 
+/// One-token router restricted to the device mask. Caller must ensure at least k entries are allowed.
+void nemo_router_resident(const float* logits, const float* bias, const uint8_t* allowed, int32_t* ids, float* weights,
+                          int64_t n_expert, int64_t k, float scale, bool norm, void* stream);
+
 /// y[r] = scale2 * sum_c W[r, c] x[c] for an NVFP4 matrix (rows, cols), cols % 64 == 0.  `relu2` applies relu(.)^2
 /// to the result.
 void nvfp4_gemv(const uint8_t* w, float scale2, const float* x, float* y, int64_t rows, int64_t cols, bool relu2,

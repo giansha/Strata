@@ -792,6 +792,11 @@ int main(int argc, char** argv) {
                              "[--expert-slots N] [--vram-limit-mib N] (--serve | --ppl IDS [--ctx N] [--chunks N] | --bench IDS [--ctx N] [--gen N])\n", argv[0]);
         return 2;
     }
+    const char* resident_route = std::getenv("STRATA_NEMO_RESIDENT_ROUTE");
+    if (resident_route && std::atoi(resident_route) != 0 && o.mtp) {
+        std::fprintf(stderr, "strata-nemotron: resident-only routing is experimental and requires MTP off\n");
+        return 2;
+    }
     if ((ppl || bench) && !ctx_given) o.max_context = std::max<int64_t>(ctx + gen, 1024);
     {
         // a card (or --vram-limit-mib) under 20 GiB: the small-card profile, unless set by hand - an 8192-row chunk

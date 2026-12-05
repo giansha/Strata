@@ -555,6 +555,9 @@ struct NemoModel::Impl {
     /// entries [0, n_ready) are in VRAM already, the rest wait for the layer's copies.  Pinned, one per MoE layer.
     uint8_t* hp_meta = nullptr;
     uint8_t* d_meta = nullptr;
+    uint8_t* h_resident = nullptr;  ///< pinned route masks, one per MoE layer
+    uint8_t* d_resident = nullptr;  ///< mask for the current layer's router
+    uint64_t resident_routed = 0, resident_fallback = 0;
     size_t meta_bytes = 0;
     uint64_t tok = 0;                     ///< decode steps so far
     bool verify = false;                  ///< forward() is a verify window: the decode path for T <= 8 rows
@@ -609,6 +612,7 @@ struct NemoModel::Impl {
     std::vector<float> pick_row;   ///< a sampled step's row on the host
     // ---- batch 1 switches (all default off) ----
     static bool env_on(const char* n) { const char* v = std::getenv(n); return v && std::atoi(v) != 0; }
+    const bool resident_route = env_on("STRATA_NEMO_RESIDENT_ROUTE");
     const bool shared_early = env_on("STRATA_NEMO_SHARED_EARLY");   ///< T1: decode's shared expert before the ids sync
     const bool lfu_fast = env_on("STRATA_NEMO_LFU_FAST");           ///< T2: decayed LFU scores once per pass
     const bool lfu_check = env_on("STRATA_NEMO_LFU_CHECK");         ///< T2: compare it with the per-slot exp
@@ -894,6 +898,7 @@ NemoModel::~NemoModel() {
     for (ExpertLayer& X : impl_->ex)
         for (uint8_t* b : X.bands) cudaFree(b);
     if (impl_->arena) cudaFreeHost(impl_->arena);
+    if (impl_->h_resident) cudaFreeHost(impl_->h_resident);
     if (impl_->embd_stage) cudaFreeHost(impl_->embd_stage);
     if (impl_->embd_pinned) cudaFreeHost(impl_->embd_pinned);
     if (impl_->img_host) cudaFreeHost(impl_->img_host);
@@ -1372,6 +1377,11 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
     I.meta_bytes = (size_t) 2 * KM * sizeof(void*) + (size_t) 2 * KM * sizeof(float) + (size_t) 2 * KM * sizeof(int32_t);
     NCK(cudaMallocHost((void**) &I.hp_meta, (size_t) moe_i * I.meta_bytes));
     if (!I.alloc((void**) &I.d_meta, I.meta_bytes, err)) return false;
+    if (I.resident_route) {
+        NCK(cudaMallocHost((void**) &I.h_resident, (size_t) moe_i * NE));
+        if (!I.alloc((void**) &I.d_resident, (size_t) NE, err)) return false;
+        std::fprintf(stderr, "strata-nemotron: experimental resident-only decode router enabled\n");
+    }
 
     vram_mark("MTP + spec + ring + prompt buffers");
     // ---- the K/V cache's base pages, then the expert cache: what is left of the card ----
@@ -1479,6 +1489,11 @@ std::string NemoModel::profile_report(bool clear) {
         std::fprintf(stderr, "host per decode MoE layer: book %.1f us, launch %.1f us (%g layers)\n", I.hms[0] / I.hms[3],
                      I.hms[1] / I.hms[3], I.hms[3]);
         if (clear) for (double& v : I.hms) v = 0;
+    }
+    if (I.resident_route) {
+        std::fprintf(stderr, "resident router: %llu masked layer-calls, %llu exact fallbacks\n",
+                     (unsigned long long) I.resident_routed, (unsigned long long) I.resident_fallback);
+        if (clear) { I.resident_routed = 0; I.resident_fallback = 0; }
     }
     if (!I.prof) return std::string();
     static const char* names[8] = {"mamba", "attention", "moe dense+router", "moe ids sync", "experts (compute)",
@@ -1773,8 +1788,30 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                 const bool dec = T == 1 || I.verify;   // the decode path: one token, or a verify window
                 const bool pskip = !dec && I.pskip_w > 0 && T <= I.pskip_max;
                 I.gemm(b.gate, I.xn, E, I.logits, NE, T, false, false);
-                strata::kernels::nemo_router(I.logits, b.bias, I.ids, I.w, T, NE, K, (float) g_.expert_weights_scale,
-                                             g_.expert_weights_norm, st);
+                bool masked_router = false;
+                uint8_t* resident_mask = nullptr;
+                if (I.resident_route && T == 1 && !I.verify) {
+                    resident_mask = I.h_resident + (size_t) b.moe * NE;
+                    int64_t ready = 0;
+                    for (int64_t e = 0; e < NE; ++e) {
+                        const int32_t slot = X.slot_of[(size_t) e];
+                        const bool present = slot >= 0 && I.fill_tok[(size_t) b.moe][(size_t) slot] != I.tok;
+                        resident_mask[e] = present ? 1 : 0;
+                        ready += present ? 1 : 0;
+                    }
+                    if (ready >= K) {
+                        NCK(cudaMemcpyAsync(I.d_resident, resident_mask, (size_t) NE, cudaMemcpyHostToDevice, st));
+                        strata::kernels::nemo_router_resident(I.logits, b.bias, I.d_resident, I.ids, I.w, NE, K,
+                                                              (float) g_.expert_weights_scale, g_.expert_weights_norm, st);
+                        masked_router = true;
+                        ++I.resident_routed;
+                    } else {
+                        ++I.resident_fallback;
+                    }
+                }
+                if (!masked_router)
+                    strata::kernels::nemo_router(I.logits, b.bias, I.ids, I.w, T, NE, K, (float) g_.expert_weights_scale,
+                                                 g_.expert_weights_norm, st);
                 if (I.topk_cut > 0 && I.topk_cut < K)   // STRATA_NEMO_TOPK_CUT=R (a quality probe): ranks >= R weigh 0
                     NCK(cudaMemset2DAsync(I.w + I.topk_cut, (size_t) K * sizeof(float), 0,
                                           (size_t) (K - I.topk_cut) * sizeof(float), (size_t) T, st));
@@ -1835,6 +1872,14 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     }
                     I.ht[0] = std::chrono::steady_clock::now();
                     std::memcpy(h_ids.data(), I.h_dids, (size_t) T * K * sizeof(int32_t));
+                    if (masked_router) {
+                        for (int32_t e : h_ids) {
+                            if (e < 0 || e >= NE || !resident_mask[e]) {
+                                err = "resident router selected an expert outside the ready mask";
+                                return false;
+                            }
+                        }
+                    }
                 } else {
                     NCK(cudaMemcpyAsync(h_ids.data(), I.ids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
                     if (pskip) {
