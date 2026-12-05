@@ -666,6 +666,7 @@ struct NemoModel::Impl {
     // ---- batch 1 switches (all default off) ----
     static bool env_on(const char* n) { const char* v = std::getenv(n); return v && std::atoi(v) != 0; }
     const bool resident_route = env_on("STRATA_NEMO_RESIDENT_ROUTE");
+    const bool resident_mtp = env_on("STRATA_NEMO_RESIDENT_MTP");
     const bool resident_ready_event = resident_route && env_on("STRATA_NEMO_RESIDENT_READY_EVENT");
     const int pinned_slots = std::getenv("STRATA_NEMO_PINNED_SLOTS")
         ? std::max(0, std::min(64, std::atoi(std::getenv("STRATA_NEMO_PINNED_SLOTS")))) : 0;
@@ -1891,7 +1892,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                 I.gemm(b.gate, I.xn, E, I.logits, NE, T, false, false);
                 bool masked_router = false;
                 uint8_t* resident_mask = nullptr;
-                if (I.resident_route && ((T == 1 && !I.verify) || (I.verify && env_on("STRATA_NEMO_RESIDENT_MTP")))) {
+                if (I.resident_route && ((T == 1 && !I.verify) || (I.verify && I.resident_mtp))) {
                     resident_mask = I.h_resident + (size_t) b.moe * NE;
                     int64_t ready = 0;
                     for (int64_t e = 0; e < NE; ++e) {
@@ -2324,7 +2325,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                 uint8_t* dst = I.slot_ptr(XN, sl);
                                 NCK(I.copy_expert(dst, XN, e, true));
                                 if (I.resident_ready_event && ((T == 1 && !I.verify) ||
-                                    (I.verify && env_on("STRATA_NEMO_RESIDENT_MTP") &&
+                                    (I.verify && I.resident_mtp &&
                                      (pt == 1 || (I.prefetch_budget >= 0 && I.prefetch_budget <= K))))) {
                                     const size_t event_index = (size_t) (budget_issued - 1);
                                     NCK(cudaEventRecord(I.prediction_done[(size_t) nm][event_index], I.cst));
