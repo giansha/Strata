@@ -533,6 +533,55 @@ struct NemoModel::Impl {
     // stream in while this layer and the Mamba / attention between compute
     cudaStream_t cst = nullptr;
     cudaEvent_t cev = nullptr;
+    struct HostStage {
+        uint8_t* data = nullptr;
+        cudaEvent_t free_after = nullptr;
+        bool busy = false;
+    };
+    std::vector<HostStage> expert_stage;
+    size_t expert_stage_next = 0;
+    struct CopyTiming { uint64_t copies = 0, bytes = 0; double wait_ms = 0, stage_ms = 0, submit_ms = 0; };
+    CopyTiming expert_copy_time[2];  // demand, prediction
+    std::vector<std::vector<cudaEvent_t>> prediction_done;
+    std::vector<std::vector<uint64_t>> prediction_tok;
+    std::vector<std::vector<int32_t>> prediction_event_of;
+    uint64_t prediction_queries = 0, prediction_ready = 0, fresh_allowed = 0, fresh_selected = 0;
+
+    cudaError_t copy_expert(uint8_t* dst, const ExpertLayer& X, int32_t expert, bool prediction) {
+        using Clock = std::chrono::steady_clock;
+        CopyTiming& timing = expert_copy_time[prediction ? 1 : 0];
+        const uint8_t* up = X.up + (size_t) expert * X.ub;
+        const uint8_t* dn = X.dn + (size_t) expert * X.db;
+        HostStage* stage = nullptr;
+        if (!expert_stage.empty()) {
+            stage = &expert_stage[expert_stage_next++ % expert_stage.size()];
+            if (stage->busy) {
+                const auto start = Clock::now();
+                const cudaError_t status = cudaEventSynchronize(stage->free_after);
+                timing.wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                if (status != cudaSuccess) return status;
+            }
+            const auto start = Clock::now();
+            std::memcpy(stage->data, up, (size_t) X.ub);
+            std::memcpy(stage->data + X.ub, dn, (size_t) X.db);
+            timing.stage_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            up = stage->data;
+            dn = stage->data + X.ub;
+        }
+        const auto start = Clock::now();
+        cudaError_t status = cudaMemcpyAsync(dst, up, X.ub, cudaMemcpyHostToDevice, cst);
+        if (status == cudaSuccess) status = cudaMemcpyAsync(dst + X.ub, dn, X.db, cudaMemcpyHostToDevice, cst);
+        timing.submit_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (status != cudaSuccess) return status;
+        if (stage) {
+            status = cudaEventRecord(stage->free_after, cst);
+            if (status != cudaSuccess) return status;
+            stage->busy = true;
+        }
+        ++timing.copies;
+        timing.bytes += X.ub + X.db;
+        return cudaSuccess;
+    }
     cudaEvent_t ovf_ev[2] = {nullptr, nullptr};   ///< decode's ring overflow halves: free after this event
     bool ovf_rec[2] = {false, false};
     bool prefetch = !std::getenv("STRATA_NEMO_PREFETCH") || std::atoi(std::getenv("STRATA_NEMO_PREFETCH")) != 0;
@@ -617,6 +666,9 @@ struct NemoModel::Impl {
     // ---- batch 1 switches (all default off) ----
     static bool env_on(const char* n) { const char* v = std::getenv(n); return v && std::atoi(v) != 0; }
     const bool resident_route = env_on("STRATA_NEMO_RESIDENT_ROUTE");
+    const bool resident_ready_event = resident_route && env_on("STRATA_NEMO_RESIDENT_READY_EVENT");
+    const int pinned_slots = std::getenv("STRATA_NEMO_PINNED_SLOTS")
+        ? std::max(0, std::min(64, std::atoi(std::getenv("STRATA_NEMO_PINNED_SLOTS")))) : 0;
     const int resident_exact = std::getenv("STRATA_NEMO_RESIDENT_EXACT")
         ? std::max(0, std::atoi(std::getenv("STRATA_NEMO_RESIDENT_EXACT"))) : 0;
     const bool shared_early = env_on("STRATA_NEMO_SHARED_EARLY");   ///< T1: decode's shared expert before the ids sync
@@ -898,6 +950,13 @@ NemoModel::~NemoModel() {
                          (unsigned long long) all[0], 100.0 * all[2] / all[1], 100.0 * all[3] / (all[0] * ((FF + 15) / 16)),
                          100.0 * all[4] / (all[0] * (FF / 64)));
     }
+    if (impl_->cst) cudaStreamSynchronize(impl_->cst);
+    for (auto& stage : impl_->expert_stage) {
+        if (stage.free_after) cudaEventDestroy(stage.free_after);
+        if (stage.data) cudaFreeHost(stage.data);
+    }
+    for (const auto& layer : impl_->prediction_done)
+        for (cudaEvent_t event : layer) if (event) cudaEventDestroy(event);
     for (void* p : impl_->allocs) cudaFree(p);
     for (KvPages* l : impl_->kv_lists)
         for (size_t i = 0; i < l->k.size(); ++i) { cudaFree(l->k[i]); cudaFree(l->ks[i]); cudaFree(l->v[i]); }
@@ -1354,6 +1413,25 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
     NCK(cudaMemset(I.zero_blob, 0, zb));
     NCK(cudaStreamCreateWithFlags(&I.cst, cudaStreamNonBlocking));
     NCK(cudaEventCreateWithFlags(&I.cev, cudaEventDisableTiming));
+    if (I.pinned_slots > 0) {
+        I.expert_stage.resize((size_t) I.pinned_slots);
+        for (auto& stage : I.expert_stage) {
+            NCK(cudaMallocHost((void**) &stage.data, (size_t) I.blob));
+            NCK(cudaEventCreateWithFlags(&stage.free_after, cudaEventDisableTiming));
+        }
+        std::fprintf(stderr, "strata-nemotron: decode pinned staging slots %d, %.2f MiB total\n",
+                     I.pinned_slots, (double) I.pinned_slots * I.blob / (1024.0 * 1024.0));
+    }
+    if (I.resident_ready_event) {
+        I.prediction_done.resize((size_t) moe_i);
+        I.prediction_tok.assign((size_t) moe_i, std::vector<uint64_t>((size_t) NE, UINT64_MAX));
+        I.prediction_event_of.assign((size_t) moe_i, std::vector<int32_t>((size_t) NE, -1));
+        for (auto& layer : I.prediction_done) {
+            layer.resize((size_t) K, nullptr);
+            for (cudaEvent_t& event : layer) NCK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+        std::fprintf(stderr, "strata-nemotron: completed prediction events included in resident mask\n");
+    }
     if (strata::kernels::nemo_fp4_ok())
         I.fp4 = std::getenv("STRATA_NEMO_FP4") ? std::atoi(std::getenv("STRATA_NEMO_FP4")) : 7;
     // the FP4 down projection writes each expert output to its (t, j) row; one weighted sum in rank order follows
@@ -1504,6 +1582,19 @@ std::string NemoModel::profile_report(bool clear) {
                      (unsigned long long) I.resident_routed, (unsigned long long) I.resident_fallback,
                      (unsigned long long) I.resident_forced_misses);
         if (clear) { I.resident_routed = 0; I.resident_fallback = 0; I.resident_forced_misses = 0; }
+    }
+    for (int kind = 0; kind < 2; ++kind) {
+        auto& t = I.expert_copy_time[kind];
+        std::fprintf(stderr, "expert copy %s: %llu experts, %llu bytes, stage %.3f ms, reuse_wait %.3f ms, memcpy_submit %.3f ms\n",
+                     kind ? "prediction" : "demand", (unsigned long long) t.copies, (unsigned long long) t.bytes,
+                     t.stage_ms, t.wait_ms, t.submit_ms);
+        if (clear) t = {};
+    }
+    if (I.resident_ready_event) {
+        std::fprintf(stderr, "prediction completion: %llu queries, %llu complete, %llu fresh allowed, %llu fresh selected\n",
+                     (unsigned long long) I.prediction_queries, (unsigned long long) I.prediction_ready,
+                     (unsigned long long) I.fresh_allowed, (unsigned long long) I.fresh_selected);
+        if (clear) I.prediction_queries = I.prediction_ready = I.fresh_allowed = I.fresh_selected = 0;
     }
     if (!I.prof) return std::string();
     static const char* names[8] = {"mamba", "attention", "moe dense+router", "moe ids sync", "experts (compute)",
@@ -1805,7 +1896,15 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     int64_t ready = 0;
                     for (int64_t e = 0; e < NE; ++e) {
                         const int32_t slot = X.slot_of[(size_t) e];
-                        const bool present = slot >= 0 && I.fill_tok[(size_t) b.moe][(size_t) slot] != I.tok;
+                        const bool fresh = slot >= 0 && I.fill_tok[(size_t) b.moe][(size_t) slot] == I.tok;
+                        bool present = slot >= 0 && !fresh;
+                        if (fresh && I.resident_ready_event && I.prediction_tok[(size_t) b.moe][(size_t) e] == I.tok) {
+                            const int32_t event_index = I.prediction_event_of[(size_t) b.moe][(size_t) e];
+                            ++I.prediction_queries;
+                            const cudaError_t status = cudaEventQuery(I.prediction_done[(size_t) b.moe][(size_t) event_index]);
+                            if (status == cudaSuccess) { present = true; ++I.prediction_ready; ++I.fresh_allowed; }
+                            else if (status != cudaErrorNotReady) { NCK(status); }
+                        }
                         resident_mask[e] = present ? 1 : 0;
                         ready += present ? 1 : 0;
                     }
@@ -1891,6 +1990,9 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                 return false;
                             }
                             if (rank < (size_t) I.resident_exact && !resident_mask[e]) ++I.resident_forced_misses;
+                            const int32_t selected_slot = X.slot_of[(size_t) e];
+                            if (resident_mask[e] && selected_slot >= 0 &&
+                                I.fill_tok[(size_t) b.moe][(size_t) selected_slot] == I.tok) ++I.fresh_selected;
                         }
                     }
                 } else {
@@ -1987,7 +2089,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         ++stats_.expert_hits;
                         if (PF[(size_t) sl]) { ++stats_.prefetch_used; PF[(size_t) sl] = 0; }
                         X.used[(size_t) sl] = p0;
-                        ready_of[u] = FT[(size_t) sl] != I.tok;
+                        ready_of[u] = FT[(size_t) sl] != I.tok || (resident_mask && resident_mask[e]);
                     }
                     // a victim: the oldest slot not used in this pass
                     auto victim = [&](ExpertLayer& XL, std::vector<uint8_t>& PFL, uint64_t since) -> int32_t {
@@ -2063,13 +2165,10 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     const bool ready_first = Impl::env_on("STRATA_NEMO_READY_FIRST");
                     struct PendingExpertCopy { uint8_t* dst; int32_t expert; };
                     std::vector<PendingExpertCopy> pending_copies;
-                    const auto submit_copy = [&](uint8_t* dst, int32_t e) {
-                        if (ready_first) {
-                            pending_copies.push_back({dst, e});
-                        } else {
-                            cudaMemcpyAsync(dst, X.up + (size_t) e * X.ub, X.ub, cudaMemcpyHostToDevice, I.cst);
-                            cudaMemcpyAsync(dst + X.ub, X.dn + (size_t) e * X.db, X.db, cudaMemcpyHostToDevice, I.cst);
-                        }
+                    const auto submit_copy = [&](uint8_t* dst, int32_t e) -> bool {
+                        if (ready_first) pending_copies.push_back({dst, e});
+                        else NCK(I.copy_expert(dst, X, e, false));
+                        return true;
                     };
                     X.dsc_ticks = UINT64_MAX;   // (LFU_FAST: this pass's victim searches share one decay table)
                     for (size_t u = 0; u < uniq.size(); ++u) {
@@ -2086,7 +2185,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         if (sl < 0 && on < ocap) {
                             if (on == 0 && I.ovf_rec[ohalf]) NCK(cudaStreamWaitEvent(I.cst, I.ovf_ev[ohalf], 0));
                             uint8_t* dst = I.ring + (size_t) (ohalf * ocap + on++) * I.blob;
-                            submit_copy(dst, e);
+                            if (!submit_copy(dst, e)) return false;
                             ovf[u] = dst;
                             ready_of[u] = 0;
                             ++stats_.expert_misses;
@@ -2107,7 +2206,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         FT[(size_t) sl] = I.tok;
                         ready_of[u] = 0;
                         uint8_t* dst = I.slot_ptr(X, sl);
-                        submit_copy(dst, e);
+                        if (!submit_copy(dst, e)) return false;
                     }
                     // the list: ready entries from the front, waiting ones from the back
                     int64_t na = 0, nb_ = 0;
@@ -2136,8 +2235,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                                            I.lat, I.eh, KT, L, FF, st);
                     for (const PendingExpertCopy& copy : pending_copies) {
                         const int32_t e = copy.expert;
-                        cudaMemcpyAsync(copy.dst, X.up + (size_t) e * X.ub, X.ub, cudaMemcpyHostToDevice, I.cst);
-                        cudaMemcpyAsync(copy.dst + X.ub, X.dn + (size_t) e * X.db, X.db, cudaMemcpyHostToDevice, I.cst);
+                        NCK(I.copy_expert(copy.dst, X, e, false));
                     }
                     NCK(cudaEventRecord(I.cev, I.cst));
                     NCK(cudaStreamWaitEvent(st, I.cev, 0));
@@ -2223,9 +2321,13 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                 PFN[(size_t) sl] = 1;
                                 I.fill_tok[(size_t) nm][(size_t) sl] = I.tok;
                                 uint8_t* dst = I.slot_ptr(XN, sl);
-                                cudaMemcpyAsync(dst, XN.up + (size_t) e * XN.ub, XN.ub, cudaMemcpyHostToDevice, I.cst);
-                                cudaMemcpyAsync(dst + XN.ub, XN.dn + (size_t) e * XN.db, XN.db, cudaMemcpyHostToDevice,
-                                                I.cst);
+                                NCK(I.copy_expert(dst, XN, e, true));
+                                if (I.resident_ready_event && T == 1 && !I.verify) {
+                                    const size_t event_index = (size_t) (budget_issued - 1);
+                                    NCK(cudaEventRecord(I.prediction_done[(size_t) nm][event_index], I.cst));
+                                    I.prediction_tok[(size_t) nm][(size_t) e] = I.tok;
+                                    I.prediction_event_of[(size_t) nm][(size_t) e] = (int32_t) event_index;
+                                }
                             }
                         if (I.prefetch_budget_trace) {
                             const uint64_t record[6] = {I.tok, (uint64_t) nm, (uint64_t) T, budget_issued,
