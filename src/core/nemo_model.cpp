@@ -10,6 +10,10 @@
 #include "strata/kernels/nemo_ops.hpp"
 #include "strata/kernels/nemo_tc.hpp"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <nvtx3/nvToolsExt.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -28,6 +32,14 @@ namespace strata::core {
 using strata::kernels::NemoWType;
 
 namespace {
+
+struct TimelineRange {
+    bool active;
+    TimelineRange(const char* name, bool enabled) : active(enabled) {
+        if (active) nvtxRangePushA(name);
+    }
+    ~TimelineRange() { if (active) nvtxRangePop(); }
+};
 
 float half_to_float(uint16_t h) {
     const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 31u, m = h & 1023u;
@@ -1805,6 +1817,10 @@ bool NemoModel::forward_all(const int32_t* tokens, int64_t n, float* all, std::s
 
 bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std::string& err) {
     Impl& I = *impl_;
+    char token_name[96] = {};
+    if (n == 1) std::snprintf(token_name, sizeof(token_name), "decode pos=%lld id=%d",
+                              (long long) pos_, (int) tokens[0]);
+    TimelineRange token_range(token_name, n == 1);
     const int64_t E = g_.n_embd, DI = g_.ssm_d_inner, CD = g_.ssm_conv_dim(), SSM_IN = g_.ssm_in_dim();
     const int64_t QD = g_.n_head * g_.head_dim, KD = g_.n_head_kv * g_.head_dim;
     const int64_t NE = g_.n_expert, K = g_.n_expert_used, L = g_.moe_latent, FF = g_.n_ff_exp, SH = g_.n_ff_shexp;
@@ -1851,6 +1867,14 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
 
         I.mark(-1);
         for (Block& b : I.blocks) {
+            char layer_name[96] = {};
+            if (T == 1) {
+                const char* kind = b.kind == NemotronBlock::Mamba ? "mamba" :
+                    b.kind == NemotronBlock::Moe ? "moe" : "attention";
+                std::snprintf(layer_name, sizeof(layer_name), "layer=%lld kind=%s moe=%d",
+                              (long long) (&b - I.blocks.data()), kind, (int) b.moe);
+            }
+            TimelineRange layer_range(layer_name, T == 1);
             strata::kernels::nemo_rms_norm_rows(I.x, b.norm, I.xn, T, E, eps, st);
             if (b.kind == NemotronBlock::Mamba) {
                 // a verify window keeps its in_proj rows for the replay (spec_step)
@@ -1939,6 +1963,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                 // decode: the next MoE layer's router on the residual as it is now (its own norm), for the prefetch
                 const bool pred = dec && I.prefetch && b.moe + 1 < (int) I.moe_block.size();
                 if (pred) {
+                    TimelineRange predict_range("predict_enqueue", T == 1);
                     const Block& nb = I.blocks[(size_t) I.moe_block[(size_t) b.moe + 1]];
                     strata::kernels::nemo_rms_norm_rows(I.x, nb.norm, I.pxn, T, E, eps, st);
                     I.gemm(nb.gate, I.pxn, E, I.plogits, NE, T, false, false);
@@ -1978,6 +2003,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         sh_done = true;
                         NCK(cudaEventSynchronize(I.ids_ev));
                     } else {
+                        TimelineRange wait_range("route_ids_wait", T == 1);
                         NCK(cudaStreamSynchronize(st));
                     }
                     I.ht[0] = std::chrono::steady_clock::now();
@@ -2166,6 +2192,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     struct PendingExpertCopy { uint8_t* dst; int32_t expert; };
                     std::vector<PendingExpertCopy> pending_copies;
                     const auto submit_copy = [&](uint8_t* dst, int32_t e) -> bool {
+                        TimelineRange demand_range("demand_copy_submit", T == 1);
                         if (ready_first) pending_copies.push_back({dst, e});
                         else NCK(I.copy_expert(dst, X, e, false));
                         return true;
@@ -2285,6 +2312,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     // the prefetch: the next MoE layer's predicted experts (ranks below tail_skip: the rest would be
                     // skipped on a miss anyway) that are not in its cache, after this layer's copies
                     if (pred) {
+                        TimelineRange prefetch_range("prefetch_submit", T == 1);
                         const int nm = b.moe + 1;
                         ExpertLayer& XN = I.ex[(size_t) nm];
                         std::vector<uint8_t>& PFN = I.pf[(size_t) nm];
