@@ -539,6 +539,10 @@ struct NemoModel::Impl {
     bool evict_lfu = std::getenv("STRATA_NEMO_EVICT") && !std::strcmp(std::getenv("STRATA_NEMO_EVICT"), "lfu");
     double lfu_decay = std::getenv("STRATA_NEMO_LFU_DECAY") ? std::atof(std::getenv("STRATA_NEMO_LFU_DECAY")) : 0.97;
     int64_t prefetch_rank = std::getenv("STRATA_NEMO_PREFETCH_RANK") ? std::atoll(std::getenv("STRATA_NEMO_PREFETCH_RANK")) : 0;
+    int64_t prefetch_budget = std::getenv("STRATA_NEMO_PREFETCH_BUDGET")
+        ? std::atoll(std::getenv("STRATA_NEMO_PREFETCH_BUDGET")) : -1;
+    FILE* prefetch_budget_trace = std::getenv("STRATA_NEMO_PREFETCH_BUDGET_TRACE")
+        ? fopen(std::getenv("STRATA_NEMO_PREFETCH_BUDGET_TRACE"), "ab") : nullptr;
     int64_t prefetch_rows = std::getenv("STRATA_NEMO_PREFETCH_ROWS") ? std::atoll(std::getenv("STRATA_NEMO_PREFETCH_ROWS")) : 1;
     std::vector<int> moe_block;           ///< MoE index -> block index
     float *pxn = nullptr, *plogits = nullptr, *pw = nullptr;
@@ -1385,6 +1389,9 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
         std::fprintf(stderr, "strata-nemotron: experimental resident decode router, exact top %d\n", I.resident_exact);
     }
 
+    if (I.prefetch_budget >= 0)
+        std::fprintf(stderr, "strata-nemotron: prefetch budget %lld per target-layer pass\n",
+                     (long long) I.prefetch_budget);
     vram_mark("MTP + spec + ring + prompt buffers");
     // ---- the K/V cache's base pages, then the expert cache: what is left of the card ----
     I.kd = KD;
@@ -2189,6 +2196,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         int64_t pk = I.tail_skip > 0 ? I.tail_skip : K;
                         if (I.prefetch_rank > 0) pk = std::min<int64_t>(pk, I.prefetch_rank);
                         const int64_t pt = T == 1 ? 1 : std::min<int64_t>(T, I.prefetch_rows);
+                        uint64_t budget_issued = 0, budget_resident = 0, budget_denied = 0;
                         ++I.clock;
                         const uint64_t q0 = I.clock;
                         XN.dsc_ticks = UINT64_MAX;
@@ -2198,11 +2206,17 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                 const int32_t sl0 = XN.slot_of[(size_t) e];
                                 if (sl0 >= 0) {
                                     XN.used[(size_t) sl0] = std::max(XN.used[(size_t) sl0], q0 - 1);
+                                    ++budget_resident;
+                                    continue;
+                                }
+                                if (I.prefetch_budget >= 0 && budget_issued >= (uint64_t) I.prefetch_budget) {
+                                    ++budget_denied;
                                     continue;
                                 }
                                 const int32_t sl = victim(XN, PFN, q0 - 1);
                                 if (sl < 0) break;
                                 ++stats_.prefetch_issued;
+                                ++budget_issued;
                                 XN.expert_in[(size_t) sl] = e;
                                 XN.slot_of[(size_t) e] = sl;
                                 XN.used[(size_t) sl] = q0;
@@ -2213,6 +2227,11 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                 cudaMemcpyAsync(dst + XN.ub, XN.dn + (size_t) e * XN.db, XN.db, cudaMemcpyHostToDevice,
                                                 I.cst);
                             }
+                        if (I.prefetch_budget_trace) {
+                            const uint64_t record[6] = {I.tok, (uint64_t) nm, (uint64_t) T, budget_issued,
+                                                        budget_resident, budget_denied};
+                            fwrite(record, sizeof(record), 1, I.prefetch_budget_trace);
+                        }
                     }
                 } else {
                     // per expert, its tokens.  Groups of at most TC_GROUP experts and tc_rows token rows: their slots
