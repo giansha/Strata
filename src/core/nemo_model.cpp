@@ -641,6 +641,8 @@ struct NemoModel::Impl {
     int64_t tail_skip = std::getenv("STRATA_NEMO_TAIL_SKIP") ? std::atoll(std::getenv("STRATA_NEMO_TAIL_SKIP")) : 0;
     int64_t topk_cut = std::getenv("STRATA_NEMO_TOPK_CUT") ? std::atoll(std::getenv("STRATA_NEMO_TOPK_CUT")) : 0;
     FILE* route_trace = std::getenv("STRATA_NEMO_ROUTE_TRACE") ? fopen(std::getenv("STRATA_NEMO_ROUTE_TRACE"), "ab") : nullptr;
+    FILE* prefetch_trace = std::getenv("STRATA_NEMO_PREFETCH_TRACE")
+        ? fopen(std::getenv("STRATA_NEMO_PREFETCH_TRACE"), "ab") : nullptr;
     // STRATA_NEMO_ZERO_STATS=1 (research): per MoE layer, the experts' relu^2 hidden values in decode / verify windows -
     // rows, values, exact zeros, all-zero blocks of 16 and of 64 (NVFP4's scale block, ggml's superblock); printed at exit
     bool zero_stats = std::getenv("STRATA_NEMO_ZERO_STATS") != nullptr;
@@ -1901,6 +1903,11 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     const int32_t hdr[2] = {(int32_t) b.moe, (int32_t) T};
                     fwrite(hdr, sizeof(hdr), 1, I.route_trace);
                     fwrite(h_ids.data(), sizeof(int32_t), (size_t) T * K, I.route_trace);
+                }
+                if (I.prefetch_trace && pred) {
+                    const int32_t hdr[2] = {(int32_t) b.moe + 1, (int32_t) T};
+                    fwrite(hdr, sizeof(hdr), 1, I.prefetch_trace);
+                    fwrite(I.h_pids, sizeof(int32_t), (size_t) T * K, I.prefetch_trace);
                 }
                 // a slot for each expert this pass needs: a hit, or the least recently used slot.  Decode (`hold`)
                 // launches all 22 experts at once, so a slot taken in this pass is not a victim there; the prompt
