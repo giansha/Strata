@@ -557,8 +557,9 @@ int run_serve(strata::core::NemoModel& m) {
         if (!ok) { std::fflush(stdout); continue; }
         const double decode_ms = ms_since(t1);
         const auto s2 = m.stats();
-        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu %llu %llu\n", produced, prompt.size(), prompt_ms, decode_ms,
-                    finish, reused, (unsigned long long) s2.expert_hits,
+        std::printf("DONE %lld %zu %.1f %.1f %s %llu %llu %zu %llu %llu\n", produced, prompt.size(), prompt_ms, decode_ms,
+                    finish, (unsigned long long) (s2.spec_accepted - spec_a0),
+                    (unsigned long long) (s2.spec_drafted - spec_d0), reused, (unsigned long long) s2.expert_hits,
                     (unsigned long long) (s2.expert_hits + s2.expert_misses));
         std::fflush(stdout);
         if (cc_on) {
