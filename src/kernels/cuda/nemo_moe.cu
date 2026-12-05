@@ -103,17 +103,17 @@ __global__ void weighted_sum_kernel(const float* __restrict__ parts, const float
 /// One block per token, one thread per expert; k rounds of a block-wide argmax (ties to the lower id).
 __global__ void router_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                               int32_t* __restrict__ ids, float* __restrict__ weights, int n_expert, int k,
-                              float scale, int norm, const uint8_t* allowed) {
+                              float scale, int norm, const uint8_t* allowed, int exact_top) {
     __shared__ float bv[32];
     __shared__ int bi[32];
     __shared__ float sel_score[32];
     const int t = blockIdx.x, e = threadIdx.x;
     const float lg = e < n_expert ? logits[(size_t) t * n_expert + e] : 0.0f;
     const float sc = 1.0f / (1.0f + expf(-lg));
-    float choice = e < n_expert && (!allowed || allowed[e]) ? sc + bias[e] : -INFINITY;
+    float choice = e < n_expert ? sc + bias[e] : -INFINITY;
     const int warp = e / 32, lane = e % 32, nwarps = blockDim.x / 32;
     for (int r = 0; r < k; ++r) {
-        float v = choice;
+        float v = allowed && r >= exact_top && (e >= n_expert || !allowed[e]) ? -INFINITY : choice;
         int id = e;
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, v, o);
@@ -156,15 +156,15 @@ void nemo_router(const float* logits, const float* bias, int32_t* ids, float* we
     if (n_tok <= 0 || n_expert > 1024 || k > 32) return;
     const int threads = (int) ((n_expert + 31) / 32 * 32);
     router_kernel<<<(unsigned) n_tok, threads, 0, (cudaStream_t) stream>>>(logits, bias, ids, weights, (int) n_expert,
-                                                                          (int) k, scale, norm ? 1 : 0, nullptr);
+                                                                          (int) k, scale, norm ? 1 : 0, nullptr, 0);
 }
 
 void nemo_router_resident(const float* logits, const float* bias, const uint8_t* allowed, int32_t* ids, float* weights,
-                          int64_t n_expert, int64_t k, float scale, bool norm, void* stream) {
-    if (n_expert <= 0 || n_expert > 1024 || k <= 0 || k > 32) return;
+                          int64_t n_expert, int64_t k, int exact_top, float scale, bool norm, void* stream) {
+    if (n_expert <= 0 || n_expert > 1024 || k <= 0 || k > 32 || exact_top < 0 || exact_top > k) return;
     const int threads = (int) ((n_expert + 31) / 32 * 32);
     router_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(logits, bias, ids, weights, (int) n_expert,
-                                                           (int) k, scale, norm ? 1 : 0, allowed);
+                                                           (int) k, scale, norm ? 1 : 0, allowed, exact_top);
 }
 
 void nvfp4_gemv(const uint8_t* w, float scale2, const float* x, float* y, int64_t rows, int64_t cols, bool relu2,

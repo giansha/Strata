@@ -557,7 +557,7 @@ struct NemoModel::Impl {
     uint8_t* d_meta = nullptr;
     uint8_t* h_resident = nullptr;  ///< pinned route masks, one per MoE layer
     uint8_t* d_resident = nullptr;  ///< mask for the current layer's router
-    uint64_t resident_routed = 0, resident_fallback = 0;
+    uint64_t resident_routed = 0, resident_fallback = 0, resident_forced_misses = 0;
     size_t meta_bytes = 0;
     uint64_t tok = 0;                     ///< decode steps so far
     bool verify = false;                  ///< forward() is a verify window: the decode path for T <= 8 rows
@@ -613,6 +613,8 @@ struct NemoModel::Impl {
     // ---- batch 1 switches (all default off) ----
     static bool env_on(const char* n) { const char* v = std::getenv(n); return v && std::atoi(v) != 0; }
     const bool resident_route = env_on("STRATA_NEMO_RESIDENT_ROUTE");
+    const int resident_exact = std::getenv("STRATA_NEMO_RESIDENT_EXACT")
+        ? std::max(0, std::atoi(std::getenv("STRATA_NEMO_RESIDENT_EXACT"))) : 0;
     const bool shared_early = env_on("STRATA_NEMO_SHARED_EARLY");   ///< T1: decode's shared expert before the ids sync
     const bool lfu_fast = env_on("STRATA_NEMO_LFU_FAST");           ///< T2: decayed LFU scores once per pass
     const bool lfu_check = env_on("STRATA_NEMO_LFU_CHECK");         ///< T2: compare it with the per-slot exp
@@ -1380,7 +1382,7 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
     if (I.resident_route) {
         NCK(cudaMallocHost((void**) &I.h_resident, (size_t) moe_i * NE));
         if (!I.alloc((void**) &I.d_resident, (size_t) NE, err)) return false;
-        std::fprintf(stderr, "strata-nemotron: experimental resident-only decode router enabled\n");
+        std::fprintf(stderr, "strata-nemotron: experimental resident decode router, exact top %d\n", I.resident_exact);
     }
 
     vram_mark("MTP + spec + ring + prompt buffers");
@@ -1491,9 +1493,10 @@ std::string NemoModel::profile_report(bool clear) {
         if (clear) for (double& v : I.hms) v = 0;
     }
     if (I.resident_route) {
-        std::fprintf(stderr, "resident router: %llu masked layer-calls, %llu exact fallbacks\n",
-                     (unsigned long long) I.resident_routed, (unsigned long long) I.resident_fallback);
-        if (clear) { I.resident_routed = 0; I.resident_fallback = 0; }
+        std::fprintf(stderr, "resident router: %llu masked layer-calls, %llu exact fallbacks, %llu forced misses\n",
+                     (unsigned long long) I.resident_routed, (unsigned long long) I.resident_fallback,
+                     (unsigned long long) I.resident_forced_misses);
+        if (clear) { I.resident_routed = 0; I.resident_fallback = 0; I.resident_forced_misses = 0; }
     }
     if (!I.prof) return std::string();
     static const char* names[8] = {"mamba", "attention", "moe dense+router", "moe ids sync", "experts (compute)",
@@ -1802,6 +1805,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     if (ready >= K) {
                         NCK(cudaMemcpyAsync(I.d_resident, resident_mask, (size_t) NE, cudaMemcpyHostToDevice, st));
                         strata::kernels::nemo_router_resident(I.logits, b.bias, I.d_resident, I.ids, I.w, NE, K,
+                                                              (int) std::min<int64_t>(I.resident_exact, K),
                                                               (float) g_.expert_weights_scale, g_.expert_weights_norm, st);
                         masked_router = true;
                         ++I.resident_routed;
@@ -1873,11 +1877,13 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                     I.ht[0] = std::chrono::steady_clock::now();
                     std::memcpy(h_ids.data(), I.h_dids, (size_t) T * K * sizeof(int32_t));
                     if (masked_router) {
-                        for (int32_t e : h_ids) {
-                            if (e < 0 || e >= NE || !resident_mask[e]) {
-                                err = "resident router selected an expert outside the ready mask";
+                        for (size_t rank = 0; rank < h_ids.size(); ++rank) {
+                            const int32_t e = h_ids[rank];
+                            if (e < 0 || e >= NE || (rank >= (size_t) I.resident_exact && !resident_mask[e])) {
+                                err = "resident router selected an invalid expert outside the ready mask";
                                 return false;
                             }
+                            if (rank < (size_t) I.resident_exact && !resident_mask[e]) ++I.resident_forced_misses;
                         }
                     }
                 } else {
