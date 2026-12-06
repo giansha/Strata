@@ -21,6 +21,10 @@ namespace strata::kernels {
 void nemo_router(const float* logits, const float* bias, int32_t* ids, float* weights, int64_t n_tok,
                  int64_t n_expert, int64_t k, float scale, bool norm, void* stream);
 
+/// Prompt router: each chunk-local patch shares its first row's selected IDs; weights use each row's logits.
+void nemo_router_prefill_patch(const float* logits, const float* bias, int32_t* ids, float* weights, int64_t n_tok,
+                               int64_t n_expert, int64_t k, int64_t patch, float scale, bool norm, void* stream);
+
 /// One-token router: exact_top unrestricted experts, then the highest-ranked masked experts. At least k must be allowed.
 void nemo_router_resident(const float* logits, const float* bias, const uint8_t* allowed, int32_t* ids, float* weights,
                           int64_t n_tok, int64_t n_expert, int64_t k, int exact_top, float scale, bool norm, void* stream);

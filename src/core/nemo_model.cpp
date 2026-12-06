@@ -451,6 +451,9 @@ struct NemoModel::Impl {
     size_t pev_next = 0;
     cudaEvent_t pcopy = nullptr;
     uint64_t pq_copies = 0;
+    uint64_t pq_bytes = 0, pq_unused = 0;
+    const bool prefill_stats = std::getenv("STRATA_NEMO_PREFILL_STATS") &&
+        std::atoi(std::getenv("STRATA_NEMO_PREFILL_STATS")) != 0;
 
     /// Plan MoE layer lm's copies: its non-resident experts (only those with rows, when `need` is given).
     std::vector<int32_t> tok_cnt, tok_pos;   ///< the prompt MoE's per-token scratch (counting sorts), zero between groups
@@ -504,6 +507,7 @@ struct NemoModel::Impl {
                 cudaMemcpyAsync(it.dst, X.up + (size_t) it.e * X.ub, X.ub, cudaMemcpyHostToDevice, cst);
                 cudaMemcpyAsync(it.dst + X.ub, X.dn + (size_t) it.e * X.db, X.db, cudaMemcpyHostToDevice, cst);
                 ++pq_copies;
+                if (prefill_stats) pq_bytes += X.ub + X.db;
             }
             ++pq_copied;
         }
@@ -512,6 +516,7 @@ struct NemoModel::Impl {
     /// behind this one on `cst`.
     void pq_drop(size_t k) {
         PItem& it = pq[k];
+        if (prefill_stats && k < pq_copied && !it.skip) ++pq_unused;
         if (k >= pq_copied) {
             it.skip = true;
             if (it.ring < 0) {   // its empty cache slot stays empty
@@ -665,6 +670,9 @@ struct NemoModel::Impl {
     std::vector<float> pick_row;   ///< a sampled step's row on the host
     // ---- batch 1 switches (all default off) ----
     static bool env_on(const char* n) { const char* v = std::getenv(n); return v && std::atoi(v) != 0; }
+    const int prefill_patch = std::getenv("STRATA_NEMO_PREFILL_PATCH")
+        ? std::max(1, std::atoi(std::getenv("STRATA_NEMO_PREFILL_PATCH"))) : 1;
+    const bool prefill_no_blind = env_on("STRATA_NEMO_PREFILL_NO_BLIND");
     const bool resident_route = env_on("STRATA_NEMO_RESIDENT_ROUTE");
     const bool resident_mtp = env_on("STRATA_NEMO_RESIDENT_MTP");
     const bool resident_ready_event = resident_route && env_on("STRATA_NEMO_RESIDENT_READY_EVENT");
@@ -1471,6 +1479,9 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
     if (I.prefetch_budget >= 0)
         std::fprintf(stderr, "strata-nemotron: prefetch budget %lld per target-layer pass\n",
                      (long long) I.prefetch_budget);
+    if (I.prefill_patch > 1 || I.prefill_no_blind)
+        std::fprintf(stderr, "strata-nemotron: experimental prompt patch %d, blind prefetch %s\n",
+                     I.prefill_patch, I.prefill_no_blind ? "off" : "on");
     vram_mark("MTP + spec + ring + prompt buffers");
     // ---- the K/V cache's base pages, then the expert cache: what is left of the card ----
     I.kd = KD;
@@ -1563,6 +1574,12 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
 
 std::string NemoModel::profile_report(bool clear) {
     Impl& I = *impl_;
+    if (I.prefill_stats) {
+        std::fprintf(stderr, "prefill expert copies submitted: %llu experts, %llu bytes, %llu not needed by the layer\n",
+                     (unsigned long long) I.pq_copies, (unsigned long long) I.pq_bytes,
+                     (unsigned long long) I.pq_unused);
+        if (clear) I.pq_copies = I.pq_bytes = I.pq_unused = 0;
+    }
     if (std::getenv("STRATA_NEMO_HOSTPROF") && I.spec_ms[3] > 0) {
         std::fprintf(stderr, "spec per window: draft %.2f ms, verify %.2f ms, rest %.2f ms (%g windows)\n",
                      I.spec_ms[0] / I.spec_ms[3], I.spec_ms[1] / I.spec_ms[3], I.spec_ms[2] / I.spec_ms[3], I.spec_ms[3]);
@@ -1920,9 +1937,14 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         ++I.resident_fallback;
                     }
                 }
-                if (!masked_router)
-                    strata::kernels::nemo_router(I.logits, b.bias, I.ids, I.w, T, NE, K, (float) g_.expert_weights_scale,
-                                                 g_.expert_weights_norm, st);
+                if (!masked_router) {
+                    if (!dec && I.prefill_patch > 1)
+                        strata::kernels::nemo_router_prefill_patch(I.logits, b.bias, I.ids, I.w, T, NE, K, I.prefill_patch,
+                                                                  (float) g_.expert_weights_scale, g_.expert_weights_norm, st);
+                    else
+                        strata::kernels::nemo_router(I.logits, b.bias, I.ids, I.w, T, NE, K, (float) g_.expert_weights_scale,
+                                                     g_.expert_weights_norm, st);
+                }
                 if (I.topk_cut > 0 && I.topk_cut < K)   // STRATA_NEMO_TOPK_CUT=R (a quality probe): ranks >= R weigh 0
                     NCK(cudaMemset2DAsync(I.w + I.topk_cut, (size_t) K * sizeof(float), 0,
                                           (size_t) (K - I.topk_cut) * sizeof(float), (size_t) T, st));
@@ -2645,7 +2667,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         // the layer is planned out: its items are done; queue the next layer's copies blindly
                         for (size_t k = q0; k < q1; ++k) PI[(size_t) I.pq[k].e] = -1;
                         I.pq_first[(size_t) lm] = SIZE_MAX;
-                        if (T >= I.blind_min && !pskip && lm + 1 < (int) I.moe_block.size() &&
+                        if (!I.prefill_no_blind && T >= I.blind_min && !pskip && lm + 1 < (int) I.moe_block.size() &&
                             I.pq_first[(size_t) lm + 1] == SIZE_MAX) {
                             I.pq_gen(lm + 1, nullptr);
                             I.pq_copy_until(SIZE_MAX);

@@ -149,6 +149,77 @@ __global__ void router_kernel(const float* __restrict__ logits, const float* __r
     }
 }
 
+// The anchor uses the same choice rule as router_kernel. Each block selects a single patch's first row.
+__global__ void prefill_patch_anchor_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                            int32_t* __restrict__ ids, float* __restrict__ weights, int n_expert,
+                                            int k, int patch, float scale, int norm) {
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ float sel_score[32];
+    const int t = blockIdx.x * patch, e = threadIdx.x;
+    const float lg = e < n_expert ? logits[(size_t) t * n_expert + e] : 0.0f;
+    const float sc = 1.0f / (1.0f + expf(-lg));
+    float choice = e < n_expert ? sc + bias[e] : -INFINITY;
+    const int warp = e / 32, lane = e % 32, nwarps = blockDim.x / 32;
+    for (int r = 0; r < k; ++r) {
+        float v = choice;
+        int id = e;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+        }
+        if (lane == 0) { bv[warp] = v; bi[warp] = id; }
+        __syncthreads();
+        if (warp == 0) {
+            v = lane < nwarps ? bv[lane] : -INFINITY;
+            id = lane < nwarps ? bi[lane] : 0x7fffffff;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+                if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+            }
+            if (lane == 0) bi[0] = id;
+        }
+        __syncthreads();
+        const int win = bi[0];
+        if (e == win) {
+            ids[(size_t) t * k + r] = win;
+            sel_score[r] = sc;
+            choice = -INFINITY;
+        }
+        __syncthreads();
+    }
+    if (e == 0) {
+        float sum = 0.0f;
+        for (int r = 0; r < k; ++r) sum += sel_score[r];
+        const float f = norm ? scale / (sum + 1e-20f) : scale;
+        for (int r = 0; r < k; ++r) weights[(size_t) t * k + r] = sel_score[r] * f;
+    }
+}
+
+// Followers keep the anchor's expert IDs, but calculate the weights from their own logits.
+__global__ void prefill_patch_follower_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                              float* __restrict__ weights, int n_expert, int k, int patch,
+                                              float scale, int norm) {
+    __shared__ float scores[32];
+    const int t = blockIdx.x, r = threadIdx.x;
+    const int first = t - t % patch;
+    if (first == t) return;
+    if (r < k) {
+        const int e = ids[(size_t) first * k + r];
+        ids[(size_t) t * k + r] = e;
+        scores[r] = 1.0f / (1.0f + expf(-logits[(size_t) t * n_expert + e]));
+    }
+    __syncthreads();
+    if (r < k) {
+        float sum = 0.0f;
+        for (int j = 0; j < k; ++j) sum += scores[j];
+        const float f = norm ? scale / (sum + 1e-20f) : scale;
+        weights[(size_t) t * k + r] = scores[r] * f;
+    }
+}
+
 }  // namespace
 
 void nemo_router(const float* logits, const float* bias, int32_t* ids, float* weights, int64_t n_tok,
@@ -157,6 +228,22 @@ void nemo_router(const float* logits, const float* bias, int32_t* ids, float* we
     const int threads = (int) ((n_expert + 31) / 32 * 32);
     router_kernel<<<(unsigned) n_tok, threads, 0, (cudaStream_t) stream>>>(logits, bias, ids, weights, (int) n_expert,
                                                                           (int) k, scale, norm ? 1 : 0, nullptr, 0);
+}
+
+void nemo_router_prefill_patch(const float* logits, const float* bias, int32_t* ids, float* weights, int64_t n_tok,
+                               int64_t n_expert, int64_t k, int64_t patch, float scale, bool norm, void* stream) {
+    if (n_tok <= 0 || n_expert <= 0 || n_expert > 1024 || k <= 0 || k > 32 || k > n_expert || patch <= 0) return;
+    if (patch == 1) {
+        nemo_router(logits, bias, ids, weights, n_tok, n_expert, k, scale, norm, stream);
+        return;
+    }
+    const int p = (int) (patch < n_tok ? patch : n_tok);
+    const int threads = (int) ((n_expert + 31) / 32 * 32);
+    cudaStream_t st = (cudaStream_t) stream;
+    prefill_patch_anchor_kernel<<<(unsigned) ((n_tok + p - 1) / p), threads, 0, st>>>(
+        logits, bias, ids, weights, (int) n_expert, (int) k, p, scale, norm ? 1 : 0);
+    prefill_patch_follower_kernel<<<(unsigned) n_tok, 32, 0, st>>>(
+        logits, ids, weights, (int) n_expert, (int) k, p, scale, norm ? 1 : 0);
 }
 
 void nemo_router_resident(const float* logits, const float* bias, const uint8_t* allowed, int32_t* ids, float* weights,
