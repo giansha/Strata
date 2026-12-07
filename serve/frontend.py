@@ -62,6 +62,10 @@ class ChatTemplate:
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        if ("medium_effort" in self.source and "medium_effort" not in kwargs
+                and kwargs.get("enable_thinking", True) is not False
+                and kwargs.get("reasoning_effort") in ("low", "medium")):
+            kwargs = {**kwargs, "medium_effort": True}
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -555,6 +559,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+        elif k == "medium_effort" and "enable_thinking" not in kwargs:
+            kwargs["medium_effort"] = bool(v)
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
