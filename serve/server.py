@@ -3651,7 +3651,8 @@ class Service:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
-                        "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
+                        "enable_thinking" not in ctk and "reasoning_effort" not in ctk and \
+                        "medium_effort" not in ctk:
                     req["reasoning_effort"] = effort
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort == "none":
@@ -6796,7 +6797,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
+                      "nemotron": "nemotron-3.5-super"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -6809,6 +6811,9 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # NVIDIA Nemotron 3.5 Super: recommended text/reasoning defaults (for vision/OCR, pass temperature=0.6 per request)
+    "nemotron": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0},
+                 "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0}},
 }
 
 

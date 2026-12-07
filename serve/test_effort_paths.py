@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -18,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, model_card_sampling, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MSG = [{"role": "user", "content": "hello"}]
@@ -167,6 +168,106 @@ class EffortPaths(unittest.TestCase):
         for given, want in (("low", "low"), ("medium", "medium"), ("none", "none")):
             with self.subTest(given=given):
                 self.assertEqual(self.level("/v1/chat/completions", {"messages": history, "reasoning_effort": given}), want)
+
+
+NEMOTRON_MINI_TEMPLATE = """\
+{%- set enable_thinking = enable_thinking if enable_thinking is defined else True %}
+{%- set medium_effort = medium_effort if medium_effort is defined else False %}
+{%- set ns = namespace(last_user_idx = -1) %}
+{%- for m in messages %}{%- if m["role"] == "user" %}{%- set ns.last_user_idx = loop.index0 %}{%- endif %}{%- endfor %}
+{%- for m in messages -%}
+<|im_start|>{{ m["role"] }}
+{%- if m["role"] == "user" and loop.index0 == ns.last_user_idx and medium_effort %}
+{{ m["content"] ~ "\\n\\n{reasoning effort: efficient}" }}
+{%- else %}
+{{ m["content"] }}
+{%- endif %}<|im_end|>
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{%- if enable_thinking -%}<|im_start|>assistant
+<think>
+{%- else -%}<|im_start|>assistant
+<think></think>{%- endif -%}
+{%- endif -%}"""
+
+
+class NemotronEffortAndSampling(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        tmpl_path = Path(cls.tmpdir.name) / "nemotron.jinja"
+        tmpl_path.write_text(NEMOTRON_MINI_TEMPLATE, encoding="utf-8")
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, "<think>\nhm\n</think>\n\nok", max_context=8192)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(tmpl_path))
+        cls.svc.model_arch = "nemotron"
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.tmpdir.cleanup()
+
+    def setUp(self):
+        self.svc.config_effort = None
+        self.svc.shared = {}
+
+    def prompt_for(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        self.engine.last_prompt = []
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            r.read()
+        return self.tok.decode(self.engine.last_prompt)
+
+    def test_nemotron_effort_maps_to_medium_effort_marker(self):
+        for body in (
+            {"messages": MSG, "reasoning_effort": "medium"},
+            {"messages": MSG, "reasoning_effort": "low"},
+            {"messages": MSG, "reasoning": {"effort": "medium"}},
+            {"messages": MSG, "chat_template_kwargs": {"medium_effort": True}},
+        ):
+            with self.subTest(body=body):
+                p = self.prompt_for("/v1/chat/completions", body)
+                self.assertIn("{reasoning effort: efficient}", p)
+                self.assertTrue(p.rstrip().endswith("<think>"))
+
+        for body in (
+            {"messages": MSG},
+            {"messages": MSG, "reasoning_effort": "high"},
+            {"messages": MSG, "chat_template_kwargs": {"medium_effort": False}},
+        ):
+            with self.subTest(body=body):
+                p = self.prompt_for("/v1/chat/completions", body)
+                self.assertNotIn("{reasoning effort: efficient}", p)
+                self.assertTrue(p.rstrip().endswith("<think>"))
+
+        p_off = self.prompt_for("/v1/chat/completions", {"messages": MSG, "reasoning_effort": "none"})
+        self.assertNotIn("{reasoning effort: efficient}", p_off)
+        self.assertTrue(p_off.rstrip().endswith("</think>"))
+
+    def test_nemotron_explicit_medium_effort_false_beats_config_effort(self):
+        self.svc.config_effort = "medium"
+        p_cfg = self.prompt_for("/v1/chat/completions", {"messages": MSG})
+        self.assertIn("{reasoning effort: efficient}", p_cfg)
+        p_override = self.prompt_for("/v1/chat/completions",
+                                     {"messages": MSG, "chat_template_kwargs": {"medium_effort": False}})
+        self.assertNotIn("{reasoning effort: efficient}", p_override)
+
+    def test_nemotron_effort_across_anthropic_and_responses(self):
+        p_anth = self.prompt_for("/v1/messages", {"messages": MSG, "max_tokens": 50,
+                                                  "output_config": {"effort": "medium"}})
+        self.assertIn("{reasoning effort: efficient}", p_anth)
+        p_resp = self.prompt_for("/v1/responses", {"input": "hello", "reasoning": {"effort": "medium"}})
+        self.assertIn("{reasoning effort: efficient}", p_resp)
+
+    def test_nemotron_model_card_sampling(self):
+        want = {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0}
+        self.assertEqual(model_card_sampling("nemotron", True), want)
+        self.assertEqual(model_card_sampling("nemotron", False), want)
 
 
 if __name__ == "__main__":
