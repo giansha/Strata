@@ -200,6 +200,14 @@ size_t ConversationCache::parked_bytes() const {
     return b;
 }
 
+void ConversationCache::report_event(const char* event, int64_t tokens, double elapsed_ms) const {
+    std::fprintf(stderr, "strata serve: conversation cache: %s %lld tokens in %.1f ms; parked=%zu bytes=%zu "
+                         "evictions=%llu parks=%llu restores=%llu skips=%llu restore_errors=%llu\n",
+                 event, (long long) tokens, elapsed_ms, parked_.size(), parked_bytes(), (unsigned long long) evictions_,
+                 (unsigned long long) parks_, (unsigned long long) restores_, (unsigned long long) skips_,
+                 (unsigned long long) restore_errors_);
+}
+
 void ConversationCache::park_current(NemoModel& m, uint64_t keep_id) {
     if (!parking()) return;
     int deep = -1;
@@ -244,11 +252,14 @@ void ConversationCache::park_current(NemoModel& m, uint64_t keep_id) {
         std::fprintf(stderr, "strata-nemotron: conv-cache: evicting a parked conversation of %lld tokens (%zu MiB)\n",
                      (long long) parked_[v].ck[0].pos, parked_[v].bytes >> 20);
         drop_parked(v);
+        ++evictions_;
         off = arena_alloc(need);
     }
     if (off == (size_t) -1) {
         std::fprintf(stderr, "strata-nemotron: conv-cache: a conversation of %lld tokens (%zu MiB) does not fit the budget\n",
                      (long long) cells, need >> 20);
+        ++skips_;
+        report_event("skipped", cells, ms_since(t0));
         return;
     }
     Parked P;
@@ -270,6 +281,8 @@ void ConversationCache::park_current(NemoModel& m, uint64_t keep_id) {
     if (!m.kv_save(cells, arena_ + off + (size_t) nck * ckpt_bytes_, err)) {
         std::fprintf(stderr, "strata-nemotron: conv-cache: parking failed: %s\n", err.c_str());
         arena_free(off, need);
+        ++skips_;
+        report_event("skipped", cells, ms_since(t0));
         return;
     }
     parked_.push_back(std::move(P));
@@ -278,6 +291,8 @@ void ConversationCache::park_current(NemoModel& m, uint64_t keep_id) {
                          "%zu of %zu MiB used\n",
                  (long long) cells, nck, last_park_ms, (double) need / (1 << 20), parked_.size(), parked_bytes() >> 20,
                  arena_cap_ >> 20);
+    ++parks_;
+    report_event("parked", cells, last_park_ms);
 }
 
 bool ConversationCache::unpark(NemoModel& m, const Choice& c, std::vector<float>& logits, std::string& err) {
@@ -286,12 +301,18 @@ bool ConversationCache::unpark(NemoModel& m, const Choice& c, std::vector<float>
     if (i == parked_.size()) { err = "parked conversation vanished"; return false; }
     Parked& p = parked_[i];
     const auto t0 = Clock::now();
+    const auto restore_failed = [&] {
+        last_restore_ms = ms_since(t0);
+        ++restore_errors_;
+        report_event("restore_failed", p.ck[(size_t) c.ck].pos, last_restore_ms);
+        return false;
+    };
     m.reset();
     clear_live();
     const size_t nck = p.ck.size();
-    if (!m.kv_restore(p.cells, arena_ + p.off + nck * ckpt_bytes_, err)) return false;
+    if (!m.kv_restore(p.cells, arena_ + p.off + nck * ckpt_bytes_, err)) return restore_failed();
     const NemoCkpt& ck = p.ck[(size_t) c.ck];
-    if (!m.checkpoint_restore(ck, err)) return false;
+    if (!m.checkpoint_restore(ck, err)) return restore_failed();
     logits = ck.logits;
     // the restored state is a live checkpoint again (a branch before this point resumes from it)
     ImgKeys ik = p.ik;
@@ -302,7 +323,11 @@ bool ConversationCache::unpark(NemoModel& m, const Choice& c, std::vector<float>
     last_restore_ms = ms_since(t0);
     std::fprintf(stderr, "strata-nemotron: conv-cache: unparked %lld tokens (K/V %lld cells) in %.1f ms\n",
                  (long long) ck.pos, (long long) p.cells, last_restore_ms);
+    const int64_t restored_pos = ck.pos;
     drop_parked(i);
+    if (ok) ++restores_;
+    else ++restore_errors_;
+    report_event(ok ? "restored" : "restore_failed", restored_pos, last_restore_ms);
     return ok;
 }
 

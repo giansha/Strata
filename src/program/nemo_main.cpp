@@ -252,10 +252,11 @@ int run_serve(strata::core::NemoModel& m) {
     const int64_t n_vocab = m.geometry().n_vocab;
     const auto st = m.stats();
     std::printf("INFO engine=strata-nemotron-v1 engine_kind=nemotron context=%lld kv=bf16 expert_slots=%lld "
-                "expert_cache_mib=%lld experts=%lld pinned=%d logit_bias=0\n",
+                "expert_cache_mib=%lld experts=%lld pinned=%d logit_bias=0 conversation_cache_mib=%llu "
+                "conversation_cache_checkpoints=%d\n",
                 (long long) m.max_context(), (long long) (st.slots_per_layer * m.geometry().count(strata::core::NemotronBlock::Moe)),
                 (long long) (st.expert_cache_gib * 1024), (long long) (m.geometry().n_expert * m.geometry().count(strata::core::NemotronBlock::Moe)),
-                st.pinned ? 1 : 0);
+                st.pinned ? 1 : 0, (unsigned long long) (g_cc.park_capacity_bytes() >> 20), g_cc.checkpoint_capacity());
     std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
 

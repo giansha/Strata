@@ -50,6 +50,8 @@ public:
     bool init(NemoModel& m, int n_ckpt, int64_t park_mib, std::string& err);
     bool enabled() const { return n_ > 0; }
     bool parking() const { return arena_cap_ > 0; }
+    int checkpoint_capacity() const { return n_; }
+    size_t park_capacity_bytes() const { return arena_cap_; }
 
     /// Forgets the live checkpoints of an older K/V generation (a reset() happened).
     void sync(const NemoModel& m);
@@ -106,6 +108,7 @@ private:
     size_t arena_alloc(size_t bytes);
     void arena_free(size_t off, size_t bytes);
     void drop_parked(size_t i);
+    void report_event(const char* event, int64_t tokens, double elapsed_ms) const;
     bool take_at(NemoModel& m, const int32_t* ids, int64_t pos, ImgKeys ik, Kind kind, std::string& err);
 
     int n_ = 0;
@@ -117,6 +120,8 @@ private:
     std::map<size_t, size_t> free_;   ///< offset -> length
     std::vector<Parked> parked_;
     uint64_t clock_ = 0;
+    uint64_t evictions_ = 0;
+    uint64_t parks_ = 0, restores_ = 0, skips_ = 0, restore_errors_ = 0;
 };
 
 }  // namespace strata::core

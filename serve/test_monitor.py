@@ -256,6 +256,49 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertIn(f'id="{el}"', html)
             self.assertIn(f'"{el}"', js)
 
+    def test_checkpoint_slots_are_distinct_from_parked_conversation_limit(self):
+        from serve.server import conversation_cache_view
+        info = {"conversation_cache_mib": 4096, "conversation_cache_checkpoints": 6}
+        parked = {"parked": 2, "bytes": 100, "parks": 2, "restores": 0, "evictions": 0}
+        card = conversation_cache_view(info, [], {}, parked)
+        self.assertTrue(card["enabled"])
+        self.assertEqual(card["budget_mib"], 4096)
+        self.assertIsNone(card["slots"])
+        self.assertEqual(card.get("checkpoint_slots"), 6)
+
+    def test_a_skipped_park_is_not_reported_as_a_successful_switch(self):
+        from serve.server import ConvCacheLog
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text(self.PARK + "strata serve: conversation cache: skipped 9000 tokens; "
+                           "parked=0 bytes=0 evictions=1\n", encoding="utf-8")
+            state = ConvCacheLog().poll(str(log), 0)
+            self.assertEqual((state["parked"], state["bytes"], state["evictions"]), (0, 0, 1))
+            self.assertEqual((state["last_event"], state["last_tokens"], state.get("skips")), ("skipped", 9000, 1))
+
+    def test_a_failed_restore_updates_occupancy_and_is_distinct_from_a_skipped_park(self):
+        from serve.server import ConvCacheLog
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text(self.PARK + "strata serve: conversation cache: restore_failed 4000 tokens; "
+                           "parked=0 bytes=0 evictions=0\n", encoding="utf-8")
+            state = ConvCacheLog().poll(str(log), 0)
+            self.assertEqual((state["parked"], state["bytes"], state["last_event"]), (0, 0, "restore_failed"))
+            self.assertEqual(state.get("restore_errors"), 1)
+
+    def test_cumulative_event_counters_survive_a_log_gap(self):
+        from serve.server import ConvCacheLog
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text("strata serve: conversation cache: parked 5000 tokens; parked=2 bytes=12345 "
+                           "evictions=3 parks=7 restores=4 skips=2 restore_errors=1\n", encoding="utf-8")
+            state = ConvCacheLog().poll(str(log), 0)
+            self.assertEqual((state["parks"], state["restores"], state["skips"], state["restore_errors"]),
+                             (7, 4, 2, 1))
+
 
 if __name__ == "__main__":
     unittest.main()
